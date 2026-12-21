@@ -8,11 +8,22 @@ The earlier BF16 hybrid backend runs MLP forward and backward on Blackhole while
 
 Use an x86-64 Linux host with a working Blackhole driver and firmware, Python 3.12 with development headers, Clang 20, Ninja, and uv. The measured host ran Ubuntu 24.04, an AMD Ryzen 7 9700X, and one visible chip of a P300 with TT-KMD 2.11.0 and firmware bundle 19.12.0. Follow the system setup and build prerequisites at the pinned SDK revision. [TT-Metal installation guide](https://github.com/tenstorrent/tt-metal/blob/56bd0b13df03ad6f3d7b837ef31b016c5b4c21fb/INSTALLING.md)
 
-Run these commands from the BlinkMimic checkout on the `tentorrent` branch.
+Set these variables before cloning. Choose new checkout directories on your machine.
+
+| Variable | Value |
+| --- | --- |
+| `BLINKMIMIC_FORK_URL` | Clone URL of the BlinkMimic fork that hosts the `tentorrent` branch |
+| `BLINKMIMIC_SOURCE_DIR` | Absolute path where you want to clone BlinkMimic |
+| `BLINKMIMIC_METAL_ROOT` | Absolute path where you want to clone TT-Metal |
 
 ```bash
+: "${BLINKMIMIC_FORK_URL:?Set the URL of the fork hosting tentorrent}"
+: "${BLINKMIMIC_SOURCE_DIR:?Set the destination path for BlinkMimic}"
+: "${BLINKMIMIC_METAL_ROOT:?Set the destination path for TT-Metal}"
+export BLINKMIMIC_METAL_ROOT
+git clone --branch tentorrent --single-branch "$BLINKMIMIC_FORK_URL" "$BLINKMIMIC_SOURCE_DIR"
+cd "$BLINKMIMIC_SOURCE_DIR"
 blinkmimic_root="$PWD"
-export BLINKMIMIC_METAL_ROOT="$(dirname "$PWD")/tt-metal-blinkmimic"
 git clone https://github.com/tenstorrent/tt-metal.git "$BLINKMIMIC_METAL_ROOT"
 (
     cd "$BLINKMIMIC_METAL_ROOT"
@@ -20,9 +31,12 @@ git clone https://github.com/tenstorrent/tt-metal.git "$BLINKMIMIC_METAL_ROOT"
     git submodule update --init --recursive
     git apply --check "$blinkmimic_root"/blackhole-port/tt*.patch
     git apply "$blinkmimic_root"/blackhole-port/tt*.patch
+    clang_c=$(command -v clang-20)
+    clang_cxx=$(command -v clang++-20)
+    python312=$(command -v python3.12)
     ./build_metal.sh --release --build-tt-train \
-        --c-compiler-path /usr/bin/clang-20 --cxx-compiler-path /usr/bin/clang++-20
-    uv venv --python /usr/bin/python3.12 .venv
+        --c-compiler-path "$clang_c" --cxx-compiler-path "$clang_cxx"
+    uv venv --python "$python312" .venv
     . .venv/bin/activate
     uv pip install --index https://download.pytorch.org/whl/cpu 'torch==2.11.0+cpu'
     uv pip install 'numpy==1.26.4' 'mujoco==3.5.0' 'PyOpenGL==4.0.0' \
@@ -40,11 +54,17 @@ The two benchmark-specific optimizations are enabled in [benchmark.sh](blackhole
 
 ## Build the BlinkMimic extensions and fetch the 40 motions
 
+Run the rest of these commands from your BlinkMimic checkout. The launcher uses
+the SDK at `BLINKMIMIC_METAL_ROOT` and its `.venv/bin/python` by default. To use
+an existing environment instead, set `BLINKMIMIC_PYTHON` to its Python executable
+and use that executable for the extension build too. Paths such as
+`data/lafan1_full` and `logs/tenstorrent` are relative to the BlinkMimic checkout.
+
 ```bash
 export TT_VISIBLE_DEVICES=0
 export TT_MESH_GRAPH_DESC_PATH="$PWD/blackhole-port/blackhole-1x1.textproto"
 blackhole-port/prepare-full.sh
-"$BLINKMIMIC_METAL_ROOT/.venv/bin/python" blackhole-port/build_fused_norm.py
+"${BLINKMIMIC_PYTHON:-$BLINKMIMIC_METAL_ROOT/.venv/bin/python}" blackhole-port/build_fused_norm.py
 blackhole-port/build-native-batch.sh
 blackhole-port/run.sh blackhole-port/check-actor-history-projection.py
 blackhole-port/run.sh blackhole-port/check-decoder-tail-adjoint.py

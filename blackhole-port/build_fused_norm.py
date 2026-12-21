@@ -10,7 +10,9 @@ import tempfile
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--metal-root", default=os.environ.get("BLINKMIMIC_METAL_ROOT", "~/tt-metal-rwkv"))
+    metal_root = os.environ.get("BLINKMIMIC_METAL_ROOT")
+    parser.add_argument("--metal-root", default=metal_root, required=not metal_root,
+                        help="tt-metal checkout (defaults to BLINKMIMIC_METAL_ROOT)")
     args = parser.parse_args()
     build = (Path(args.metal_root).expanduser() / "build").resolve()
     target = "tt-train/sources/ttml/CMakeFiles/_ttml.dir/nanobind/nb_ops.cpp.o"

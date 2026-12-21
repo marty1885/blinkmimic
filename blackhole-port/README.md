@@ -6,15 +6,9 @@ The port adds BF16 MLP training on one Blackhole chip to BlinkMimic commit `d264
 
 ## Setup
 
-Use the existing QuietBox TT-Metal build at `~/tt-metal-rwkv`, or set `BLINKMIMIC_METAL_ROOT` to an equivalent build with its environment script. Use a separate package directory for MuJoCo and rendering dependencies.
-
-```sh
-~/.local/bin/uv pip install --target .bh-native --no-deps 'mujoco==3.5.0' PyOpenGL
-blackhole-port/prepare-full.sh
-python3 blackhole-port/build_fused_norm.py
-```
-
-The asset script pins the motion and robot revisions and verifies each clip against the dataset's Git blob ID. Set `BLINKMIMIC_HF_ENDPOINT` and `BLINKMIMIC_HF_FALLBACK` for different download mirrors.
+Follow the [setup guide](../tenstorrent.md) to clone the branch, build TT-Metal
+and the BlinkMimic extensions, and fetch the assets. The commands below run from
+the root of your BlinkMimic checkout with `BLINKMIMIC_METAL_ROOT` configured.
 
 ## TTML-resident training
 
