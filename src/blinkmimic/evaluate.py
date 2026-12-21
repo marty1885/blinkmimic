@@ -25,6 +25,7 @@ parser.add_argument("--robot", type=str, default="g1", help="robot package under
 parser.add_argument("--run_dir", type=str, required=True)
 parser.add_argument("--watch", action="store_true")
 parser.add_argument("--ckpt", type=str, default=None, help="evaluate one checkpoint")
+parser.add_argument("--record_seconds", type=float, help="optional duration for a preview recording")
 parser.add_argument("--record", type=str, default=None, help="save trajectories (npz) for rendering")
 parser.add_argument("--motion_dir", type=str, default=None, help="defaults to the robot's motion directory")
 parser.add_argument("--every", type=int, default=1, help="evaluate every n-th checkpoint")
@@ -33,7 +34,12 @@ parser.add_argument("--dr_parts", type=str, default="all", choices=["all", "dyna
                     help="with --dr_from: take only its simulator randomization or only its sensing")
 parser.add_argument("--repeats", type=int, default=1, help="rollouts per clip")
 parser.add_argument("--seed", type=int, default=0)
+parser.add_argument("--mlp_backend", choices=["cuda", "torch", "blackhole"], default="cuda",
+                    help="CUDA upstream, CPU Torch BF16 reference, or Blackhole BF16 MLPs with CPU simulation")
+parser.add_argument("--blackhole_device", type=int, default=0)
 args = parser.parse_args()
+if args.record_seconds is not None and (not args.record or args.record_seconds <= 0):
+    parser.error("--record_seconds requires --record and a positive duration")
 
 import dataclasses
 import re
@@ -76,7 +82,21 @@ def transfer_dr(target: RobotSpec, source: RobotSpec, parts: str = "all") -> Rob
 
 torch.backends.cuda.matmul.allow_tf32 = True
 torch.manual_seed(args.seed)
-dev = "cuda:0"
+dev = "cuda:0" if args.mlp_backend == "cuda" else "cpu"
+if dev == "cpu":
+    import atexit
+
+    from blinkmimic.blackhole import mlp_backend
+
+    backend_context = mlp_backend(args.mlp_backend, args.blackhole_device)
+    backend = backend_context.__enter__()
+
+    def close_backend():
+        if backend is not None:
+            print(f"Blackhole MLP calls: {backend.forward_calls} forward, {backend.backward_calls} backward", flush=True)
+        backend_context.__exit__(None, None, None)
+
+    atexit.register(close_backend)
 robot = get_robot(args.robot)
 if args.dr_from:
     robot = transfer_dr(robot, robot if args.dr_from == "self" else get_robot(args.dr_from), args.dr_parts)
@@ -108,7 +128,8 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
     steps = torch.zeros(N, device=dev)
     hist = None
     traj = {"root_p": [], "root_quat": [], "q": [], "f": [], "alive": []}
-    while not bool(env.done_eval.all()):
+    frame_limit = max(1, round(args.record_seconds * 50)) if args.record_seconds is not None else None
+    while not bool(env.done_eval.all()) and (frame_limit is None or len(traj["alive"]) < frame_limit):
         S = env.state()
         o = env.observe()
         hist = o.unsqueeze(1).repeat(1, Hh, 1) if hist is None else torch.cat((hist[:, 1:], o.unsqueeze(1)), 1)
@@ -136,14 +157,23 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
         "per_clip": {motion.names[i]: round(norm_c[i].item(), 4) for i in range(C)},
         "per_clip_fail_rate": {motion.names[i]: round(fail_c[i].item(), 3) for i in range(C) if fail_c[i] > 0},
     }
+    if frame_limit is not None:
+        res["rollout_capped_seconds"] = args.record_seconds
     if record:
-        np.savez_compressed(record, names=np.array(motion.names), **{k: torch.stack(v).numpy() for k, v in traj.items()},
+        final_state = env.state()
+        traj["root_p"].append(final_state[0].cpu())
+        traj["root_quat"].append(mat_to_quat(final_state[1]).cpu())
+        traj["q"].append(final_state[4].cpu())
+        traj["f"].append(env.f.cpu())
+        traj["alive"].append((~env.done_eval).cpu())
+        np.savez_compressed(record, names=np.array(motion.names), failed=env.failed_eval.cpu().numpy(),
+                            **{k: torch.stack(v).numpy() for k, v in traj.items()},
                             ref_root_p=motion.root_p.cpu().numpy(), ref_root_R=motion.root_R.cpu().numpy(), ref_q=motion.q.cpu().numpy(),
                             clip_start=motion.clip_start.cpu().numpy(), clip_len=motion.clip_len.cpu().numpy())  # fmt: skip
     return res
 
 
-sim_cfg = make_sim(robot)
+sim_cfg = make_sim(robot, dev)
 env = TrackingSim(sim_cfg, N, robot, motion, mdp, dev, eval_mode=True, randomize=args.dr_from is not None)
 if args.ckpt:
     ck = torch.load(args.ckpt, map_location=dev)

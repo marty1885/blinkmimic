@@ -23,11 +23,12 @@ class MuonAdam:
     tensor learning rate (torch.optim.Muon reads a tensor lr on the host, so a captured step would freeze it)."""
 
     def __init__(self, model: nn.Module, mlps: list[nn.Module], lr: float, betas=(0.9, 0.95), fused: bool = True,
-                 capturable: bool = False):  # fmt: skip
+                 capturable: bool = False, orthogonalize=None):  # fmt: skip
         hidden = {id(l.weight) for m in mlps for l in _linears(m)[1:-1]}
         muon = [p for p in model.parameters() if id(p) in hidden]
         adam = [p for p in model.parameters() if id(p) not in hidden and p.requires_grad]
         self.capturable = capturable
+        self.orthogonalize = orthogonalize
         if capturable:
             dev = muon[0].device
             self.muon = torch.optim.Muon(muon, lr=torch.tensor(float(lr), device=dev), weight_decay=0.0, adjust_lr_fn="match_rms_adamw")
@@ -62,7 +63,8 @@ class MuonAdam:
                 else:
                     buf.copy_(torch.where(ok, buf.lerp(p.grad, 1 - g["momentum"]), buf))
                 update = p.grad.lerp(buf, g["momentum"]) if g["nesterov"] else buf
-                update = _zeropower_via_newtonschulz(update, g["ns_coefficients"], g["ns_steps"], g["eps"])
+                orthogonalize = self.orthogonalize or _zeropower_via_newtonschulz
+                update = orthogonalize(update, g["ns_coefficients"], g["ns_steps"], g["eps"])
                 ratio = _adjust_lr(1.0, g["adjust_lr_fn"], p.shape)
                 d = update.to(p.dtype) * (g["lr"] * -ratio)  # fp32 product (a bf16 update x 0-dim tensor stays bf16)
                 p.add_(d if ok is None else torch.where(ok, d, 0.0))
@@ -72,7 +74,7 @@ class MuonAdam:
         """``ok``: optional 0-dim bool device tensor; where it is false the whole step is skipped without a host read
         (parameters, momenta, Adam moments and step counts unchanged). The gradients must be finite (zero them first)."""
         if ok is not None:
-            if self.capturable:
+            if self.capturable or self.orthogonalize is not None:
                 self._muon_step_tensor_lr(ok)
             else:  # torch.optim.Muon's own step (unchanged arithmetic), undone where ok is false
                 ps = [p for g in self.muon.param_groups for p in g["params"] if p.grad is not None]
@@ -90,7 +92,7 @@ class MuonAdam:
             finally:
                 self.adam.found_inf = None
             return
-        if self.capturable:
+        if self.capturable or self.orthogonalize is not None:
             self._muon_step_tensor_lr()
         else:
             self.muon.step()

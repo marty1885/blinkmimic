@@ -14,11 +14,7 @@ import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-import mujoco
 import torch
-from mjlab.envs.mdp import dr
-from mjlab.managers.event_manager import RecomputeLevel
-from mjlab.managers.scene_entity_config import SceneEntityCfg
 
 if TYPE_CHECKING:
     from .robot import RobotSpec
@@ -95,6 +91,9 @@ class XiLayout:
             add("com_mass", [sum(c.com_mass_range) / 2], [(c.com_mass_range[1] - c.com_mass_range[0]) / 2])
         self.link_bodies: list[str] = []
         if c.link_mass_range is not None:
+
+            import mujoco
+
             m = mujoco.MjModel.from_xml_path(robot.mjcf_path)
             excl = (robot.com_body, *c.link_mass_exclude)
             self.link_bodies = [m.body(b).name for b in range(1, m.nbody)
@@ -137,6 +136,13 @@ class DomainRandomizer:
     """
 
     def __init__(self, robot: RobotSpec, layout: XiLayout, env, eval_mode: bool):
+        global dr, RecomputeLevel, SceneEntityCfg, mujoco
+        import mujoco, mujoco
+        import mujoco
+        from mjlab.envs.mdp import dr
+        from mjlab.managers.event_manager import RecomputeLevel
+        from mjlab.managers.scene_entity_config import SceneEntityCfg
+
         self.cfg, self.spec, self.layout, self.env = robot.dr, robot, layout, env
         self.eval_mode = eval_mode
         c, sim, ent = self.cfg, env.sim, env.robot

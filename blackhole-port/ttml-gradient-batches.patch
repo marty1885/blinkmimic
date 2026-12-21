@@ -1,0 +1,168 @@
+diff --git a/tt-train/sources/ttml/autograd/tensor.cpp b/tt-train/sources/ttml/autograd/tensor.cpp
+index c5e429eb3c0..8087f100949 100644
+--- a/tt-train/sources/ttml/autograd/tensor.cpp
++++ b/tt-train/sources/ttml/autograd/tensor.cpp
+@@ -4,6 +4,8 @@
+ 
+ #include "tensor.hpp"
+ 
++#include <utility>
++
+ #include "autograd/auto_context.hpp"
+ #include "core/tt_tensor_utils.hpp"
+ #include "ttnn_fixed/trivial_ttnn_ops.hpp"
+@@ -26,10 +28,90 @@ void topological_sort(
+     sorted_nodes.push_back(node_id);
+ }
+ 
++// A backward scope can defer independent FP32 gradient contributions until a consumer
++// requests them. Every accumulator retains its original addition order and receives fresh storage.
++using GradientBatch = std::vector<std::vector<ttnn::Tensor>>;
++using GradientBatchFunction = std::function<std::vector<ttnn::Tensor>(const GradientBatch&)>;
++
++struct PendingGradient {
++    ttml::autograd::TensorPtr tensor;
++    std::vector<ttnn::Tensor> terms;
++};
++
++class GradientBatchScope {
++public:
++    explicit GradientBatchScope(const GradientBatchFunction& add) : add_(add) {}
++
++    bool contains(const ttml::autograd::Tensor* tensor) const {
++        return std::ranges::any_of(pending_, [tensor](const auto& entry) { return entry.tensor.get() == tensor; });
++    }
++
++    void erase(const ttml::autograd::Tensor* tensor) {
++        std::erase_if(pending_, [tensor](const auto& entry) { return entry.tensor.get() == tensor; });
++    }
++
++    void append(ttml::autograd::TensorPtr tensor, const ttnn::Tensor& initial, const ttnn::Tensor& contribution) {
++        for (auto& entry : pending_) {
++            if (entry.tensor == tensor) {
++                entry.terms.push_back(contribution);
++                if (entry.terms.size() == 4) {
++                    flush();
++                }
++                return;
++            }
++        }
++        pending_.push_back({std::move(tensor), {initial, contribution}});
++        if (pending_.size() == 64) {
++            flush();
++        }
++    }
++
++    void flush() {
++        if (pending_.empty()) {
++            return;
++        }
++        auto pending = std::exchange(pending_, {});
++        GradientBatch inputs;
++        inputs.reserve(pending.size());
++        for (auto& entry : pending) {
++            inputs.push_back(std::move(entry.terms));
++        }
++        auto results = add_(inputs);
++        if (results.size() != pending.size()) {
++            throw std::logic_error("Grouped gradient dispatch returned the wrong number of gradients");
++        }
++        for (size_t i = 0; i < pending.size(); ++i) {
++            pending[i].tensor->set_grad(results[i]);
++        }
++    }
++
++private:
++    const GradientBatchFunction& add_;
++    std::vector<PendingGradient> pending_;
++};
++
++thread_local GradientBatchScope* gradient_batch = nullptr;
++
+ }  // namespace
+ 
+ namespace ttml::autograd {
+ 
++void backward_with_gradient_batches(Tensor& tensor, const GradientBatchFunction& add) {
++    if (gradient_batch != nullptr) {
++        throw std::logic_error("Grouped backward scopes cannot be nested");
++    }
++    GradientBatchScope batch(add);
++    gradient_batch = &batch;
++    try {
++        tensor.backward();
++        batch.flush();
++    } catch (...) {
++        gradient_batch = nullptr;
++        throw;
++    }
++    gradient_batch = nullptr;
++}
++
+ Tensor::Tensor(const ttnn::Tensor& value, bool requires_grad) : m_value(value), m_requires_grad(requires_grad) {
+ }
+ 
+@@ -57,6 +139,18 @@ void Tensor::add_grad(const ttnn::Tensor& grad) {
+             fmt::format("Shapes of gradients are not equal. Expected: {}, got: {}", m_grad_shape, grad_shape));
+     }
+ 
++    if (gradient_batch != nullptr) {
++        if (m_grad.dtype() == ttnn::DataType::FLOAT32 && grad.dtype() == ttnn::DataType::FLOAT32) {
++            if (auto owner = weak_from_this().lock()) {
++                gradient_batch->append(std::move(owner), m_grad, grad);
++                return;
++            }
++        }
++        if (gradient_batch->contains(this)) {
++            gradient_batch->flush();
++        }
++    }
++
+     // It is important to not use inline addition here
+     // m_grad might share memory with other tensors
+     constexpr ttsl::Span<const ttnn::operations::unary::EltwiseUnaryWithParam> none{};
+@@ -105,7 +199,7 @@ void Tensor::backward(bool retain_graph) {
+ }
+ 
+ bool Tensor::is_grad_initialized() const {
+-    return core::is_tensor_initialized(get_grad());
++    return core::is_tensor_initialized(m_grad);
+ }
+ 
+ void Tensor::try_init_grad(bool init_ones) {
+@@ -136,6 +230,9 @@ void Tensor::assign(const ttnn::Tensor& value) {
+ }
+ 
+ void Tensor::set_grad(const ttnn::Tensor& grad) {
++    if (gradient_batch != nullptr && gradient_batch->contains(this)) {
++        gradient_batch->erase(this);
++    }
+     if (core::is_tensor_initialized(grad)) {
+         auto grad_shape = grad.logical_shape();
+         auto value_shape = m_value.get_tensor(PreferredPrecision::NATIVE).logical_shape();
+@@ -161,6 +258,9 @@ void Tensor::set_requires_grad(bool requires_grad) {
+         // get_requires_grad() filter, the optimizer state built from it) would keep being
+         // reapplied by step() every subsequent call, since step() only checks
+         // is_grad_initialized() rather than get_requires_grad().
++        if (gradient_batch != nullptr && gradient_batch->contains(this)) {
++            gradient_batch->erase(this);
++        }
+         m_grad = ttnn::Tensor();
+     }
+ }
+@@ -174,11 +274,14 @@ MutableTensorView Tensor::get_value_for_update(PreferredPrecision precision) {
+ }
+ 
+ const ttnn::Tensor& Tensor::get_grad() const {
++    if (gradient_batch != nullptr && gradient_batch->contains(this)) {
++        gradient_batch->flush();
++    }
+     return m_grad;
+ }
+ 
+ ttnn::Tensor& Tensor::get_grad() {
+-    return m_grad;
++    return const_cast<ttnn::Tensor&>(std::as_const(*this).get_grad());
+ }
+ 
+ bool Tensor::get_requires_grad() const {

@@ -17,3 +17,13 @@ results/
 *.pdf
 # virtual environment
 .venv/
+
+# Blackhole dependencies, generated files, and local extensions
+/.bh-assets/
+/.bh-deps/
+/.bh-min/
+/.bh-native/
+/generated/
+/MUJOCO_LOG.TXT
+/src/blinkmimic/_blinkmimic_norm*.so
+/src/blinkmimic/_native_batch.so

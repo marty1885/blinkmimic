@@ -11,8 +11,6 @@ import os
 
 import mujoco
 import numpy as np
-from mjlab.actuator import BuiltinPositionActuatorCfg
-from mjlab.entity import EntityArticulationInfoCfg, EntityCfg
 
 from blinkmimic.robot import MotionArrays, RobotSpec
 
@@ -117,6 +115,8 @@ def get_spec() -> mujoco.MjSpec:
 
 
 def _actuators() -> tuple[BuiltinPositionActuatorCfg, ...]:
+    from mjlab.actuator import BuiltinPositionActuatorCfg
+
     # The velocity limits of JOINT_MOTORS are not simulated: MuJoCo has no joint velocity limit.
     acts = []
     for name in G1_JOINT_NAMES:
@@ -134,6 +134,8 @@ def _actuators() -> tuple[BuiltinPositionActuatorCfg, ...]:
 
 
 def get_robot_cfg() -> EntityCfg:
+    from mjlab.entity import EntityArticulationInfoCfg, EntityCfg
+
     return EntityCfg(
         init_state=EntityCfg.InitialStateCfg(pos=(0.0, 0.0, 0.76), joint_pos=DEFAULT_JOINT_POS, joint_vel={".*": 0.0}),
         spec_fn=get_spec,

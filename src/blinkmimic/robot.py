@@ -13,7 +13,10 @@ from dataclasses import field
 from typing import Callable
 
 import numpy as np
-from mjlab.entity import EntityCfg
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from mjlab.entity import EntityCfg
 
 from .dr import DomainRandCfg
 from .sensing import SensingCfg

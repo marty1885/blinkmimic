@@ -41,6 +41,10 @@ parser.add_argument("--fail_reset", type=float, default=0.0,
 parser.add_argument("--fused_adam", action="store_true", help="fused Adam kernels and a compiled critic update")
 parser.add_argument("--pi_beta1", type=float, default=0.9, help="Adam beta1 of the policy (SHAC uses 0.7)")
 parser.add_argument("--pi_clip_value", type=float, default=0.1, help="element-wise policy gradient clip after the norm clip (<= 0: off)")
+parser.add_argument("--reuse_actor_fk", action="store_true", help="reuse actor reward errors as critic features")
+parser.add_argument("--batch_fk", action="store_true", help="batch G1 forward kinematics by tree depth")
+parser.add_argument("--native_rot", dest="fused_rot", action="store_false", default=False,
+                    help="use batched matmul for rotations")
 parser.add_argument("--fused_rot", action="store_true", help="elementwise 3x3 products (fused by torch.compile) instead of cuBLAS bmm")
 parser.add_argument("--compile_more", action="store_true",
                     help="also compile the per-sim-step MDP heads (reward, termination, obs, goal), the WM normalizer inputs, and the critic bootstrap")  # fmt: skip
@@ -129,7 +133,39 @@ parser.add_argument("--log_dir", type=str, default=os.path.join(REPO, "logs", "r
 parser.add_argument("--seed", type=int, default=0)
 parser.add_argument("--resume", type=str, default=None)
 parser.add_argument("--amp", type=str, default="bf16", choices=["none", "bf16"], help="autocast dtype for MLP matmuls")
+parser.add_argument("--mlp_backend", choices=["cuda", "torch", "blackhole"], default="cuda",
+                    help="CUDA upstream, CPU Torch BF16 reference, or Blackhole BF16 MLPs with CPU simulation")
+parser.add_argument("--blackhole_device", type=int, default=0)
+
+parser.add_argument("--device_critic_adam", action="store_true", help="keep the critic's Adam state on Blackhole")
+parser.add_argument("--device_critic_cache", action="store_true", help="cache normalized critic features in row-major DRAM across epochs")
+parser.add_argument("--device_critic_mse", action="store_true", help="run the critic loss and its backward pass together on Blackhole")
+parser.add_argument("--device_muon", action="store_true", help="run Muon orthogonalization on Blackhole")
+parser.add_argument("--device_grad_accum", action="store_true", help="sum MLP parameter grads on Blackhole before passing them to Torch")
+parser.add_argument("--batch_goal_encoding", action="store_true", help="encode the known goal sequence together")
+parser.add_argument("--phase_profile", action="store_true", help="emit host-backend phase timings to phase_profile.csv")
 args = parser.parse_args()
+
+if args.device_critic_adam and not args.device_critic_cache:
+    parser.error("--device_critic_adam requires --device_critic_cache")
+if args.device_critic_cache and (not args.device_critic_mse or
+                                  os.environ.get("BLINKMIMIC_MLP_EXECUTION") != "device-layout"):
+    parser.error("--device_critic_cache requires --device_critic_mse and device-layout")
+if (args.device_muon or args.device_critic_mse) and (args.mlp_backend != "blackhole" or
+                         os.environ.get("BLINKMIMIC_MLP_EXECUTION") not in ("device-layout", "trace")):
+    parser.error("device Muon and critic MSE require --mlp_backend blackhole and device-layout or trace execution")
+if args.device_grad_accum and (args.mlp_backend != "blackhole" or
+                               os.environ.get("BLINKMIMIC_MLP_EXECUTION") not in ("device-layout", "trace")):
+    parser.error("--device_grad_accum requires --mlp_backend blackhole and device-layout or trace execution")
+if args.batch_goal_encoding and args.mlp_backend == "cuda":
+    parser.error("--batch_goal_encoding is available with the host-driven backends")
+if args.phase_profile and args.mlp_backend == "cuda":
+    parser.error("--phase_profile is available with the host-driven backends")
+if args.mlp_backend != "cuda":
+    if args.amp != "bf16":
+        parser.error("Torch CPU and Blackhole use BF16 MLPs")
+    if args.cuda_graph or args.collect_graph or args.eprobe_graph or args.eprobe_async or args.compile_more:
+        parser.error("CUDA graphs and --compile_more require --mlp_backend cuda")
 
 import torch
 import torch.nn as nn
@@ -153,13 +189,52 @@ torch.backends.cuda.matmul.allow_tf32 = True
 torch.backends.cudnn.allow_tf32 = True
 torch.manual_seed(args.seed)
 networks.AMP_DTYPE = torch.bfloat16 if args.amp == "bf16" else None
-dev = "cuda:0"
+dev = "cuda:0" if args.mlp_backend == "cuda" else "cpu"
+device_muon = None
+device_critic_mse = None
+if dev == "cpu":
+    import atexit
+
+    from blinkmimic.blackhole import mlp_backend
+
+    backend_context = mlp_backend(args.mlp_backend, args.blackhole_device)
+    backend = backend_context.__enter__()
+
+    def close_backend():
+        if device_critic_mse is not None:
+            print(f"Fused critic MSE: {device_critic_mse.calls} updates in {device_critic_mse.elapsed_ns / 1e9:.3f} seconds", flush=True)
+            if device_critic_mse.cached_rows:
+                print(f"Cached critic input rows: {device_critic_mse.cached_rows}", flush=True)
+            if device_critic_mse.adam is not None:
+                print(f"Device critic Adam: {device_critic_mse.adam.calls} updates in "
+                      f"{device_critic_mse.adam.elapsed_ns / 1e9:.3f} seconds", flush=True)
+            device_critic_mse.release()
+        if device_muon is not None:
+            print(f"Device Muon orthogonalization: {device_muon.calls} calls in {device_muon.elapsed_ns / 1e9:.3f} seconds", flush=True)
+            device_muon.release()
+        if backend is not None:
+            print(f"Blackhole MLP calls: {backend.forward_calls} forward, {backend.backward_calls} backward", flush=True)
+            if hasattr(backend, "trace_captures"):
+                print(f"MLP trace: {backend.trace_captures} captures, {backend.trace_replays} replays", flush=True)
+                print(f"Device parameter gradients: {backend.grad_contributions} contributions, {backend.grad_downloads} downloads "
+                      f"in {backend.grad_flush_ns / 1e9:.3f} seconds", flush=True)
+        backend_context.__exit__(None, None, None)
+
+    atexit.register(close_backend)
+    if args.device_muon:
+        from blinkmimic.blackhole_muon import BlackholeMuon
+
+        device_muon = BlackholeMuon(backend)
+    if args.device_critic_mse:
+        from blinkmimic.blackhole_critic import BlackholeCriticMSE
+
+        device_critic_mse = BlackholeCriticMSE(backend)
 os.makedirs(args.log_dir, exist_ok=True)
 json.dump(vars(args), open(os.path.join(args.log_dir, "args.json"), "w"), indent=2)
 
 robot = get_robot(args.robot)
 J = robot.num_joints
-kin = Kinematics(robot, dev)
+kin = Kinematics(robot, dev, batch_tree=args.batch_fk)
 motion = MotionLib.from_dir(args.motion_dir or robot.motion_dir, robot, kin, dev)
 layout = XiLayout(robot, dev)
 normalize_xi = layout.normalize
@@ -173,7 +248,7 @@ widths = lambda s: tuple(int(x) for x in s.split(","))  # noqa: E731
 networks.RunningNorm.no_sync = args.no_sync
 rotations.ELEMENTWISE = args.fused_rot
 
-wm = WorldModel(J, layout.dim, use_prev_action=robot.has_action_delay, hidden=widths(args.wm_hidden),
+wm = WorldModel(J, layout.dim, use_prev_action=robot.has_action_delay if dev != "cpu" else False, hidden=widths(args.wm_hidden),
                 structured=args.wm_structured, dt=CONTROL_DT).to(dev)  # fmt: skip
 pi = Policy(mdp.obs_dim, GOAL_DIM, J, hist=Hh, enc_hidden=widths(args.enc_hidden), dec_hidden=widths(args.dec_hidden),
             **policy_kwargs(vars(args), robot)).to(dev)
@@ -191,11 +266,11 @@ adam_kw = lambda: {"fused": True, "capturable": True, "lr": torch.tensor(args.lr
 if args.wm_opt == "muon" or args.pi_opt == "muon":
     from blinkmimic.optim import MuonAdam
 if args.wm_opt == "muon":
-    opt_wm = MuonAdam(wm, [wm.net], lr=args.lr, betas=(0.9, 0.999), fused=args.fused_adam, capturable=GRAPH)
+    opt_wm = MuonAdam(wm, [wm.net], lr=args.lr, betas=(0.9, 0.999), fused=args.fused_adam, capturable=GRAPH, orthogonalize=device_muon)
 else:
     opt_wm = torch.optim.Adam(wm.parameters(), **adam_kw())
 if args.pi_opt == "muon":
-    opt_pi = MuonAdam(pi, [pi.enc, pi.dec], lr=args.lr, betas=(args.pi_beta1, 0.95), fused=args.fused_adam, capturable=GRAPH)
+    opt_pi = MuonAdam(pi, [pi.enc, pi.dec], lr=args.lr, betas=(args.pi_beta1, 0.95), fused=args.fused_adam, capturable=GRAPH, orthogonalize=device_muon)
 else:
     opt_pi = torch.optim.Adam(pi.parameters(), betas=(args.pi_beta1, 0.95), **adam_kw())
 NONFINITE = torch.zeros((), dtype=torch.long, device=dev)  # --no_sync: skipped non-finite policy updates
@@ -244,6 +319,13 @@ if args.resume:
     del ck
 
 
+if args.device_critic_adam:
+    device_critic_mse.prepare_optimizer(opt_v)
+
+if args.mlp_backend == "blackhole" and hasattr(backend, "prepare_parameters"):
+    backend.prepare_parameters((wm.net, pi.enc, pi.dec, critic.net))
+
+
 # per-component floors on the error normalization (pos, rot, lin vel, ang vel, q, qd increments)
 ERR_FLOOR = torch.cat((torch.full((3,), 3e-3), torch.full((3,), 5e-3), torch.full((3,), 2e-2), torch.full((3,), 5e-2),
                        torch.full((J,), 3e-3), torch.full((J,), 5e-2))).to(dev)  # fmt: skip
@@ -273,13 +355,13 @@ def _wm_err(S_hat, s1, mask):
     return (e * mask).sum() / s1.shape[0], e[:, -1]
 
 
-def _imag_step(S, o_hist, a_prev, f, xi, xi_n, g):
-    a = pi(o_hist, g)
+def _imag_step(S, o_hist, a_prev, f, xi, xi_n, g, z=None, g_next=None):
+    a = pi(o_hist, g, z)
     S1 = wm.step(S, a, a_prev, xi_n)
     f1 = f + 1
     o1 = mdp.add_noise(mdp.obs(S1, a, xi, f1))
     o_hist = torch.cat((o_hist[:, 1:], o1.unsqueeze(1)), 1)
-    return S1, a, o_hist, f1, motion.goal(f1, K)
+    return S1, a, o_hist, f1, motion.goal(f1, K) if g_next is None else g_next
 
 
 def _imag_step_sensed(S, o_hist, a_prev, f, xi, xi_n, g, st):
@@ -316,19 +398,20 @@ def _wm_norm_data(S0, S1, a, a_prev, xi):
     return wm.inputs(S0, a, a_prev, normalize_xi(xi)), wm.targets(S0, S1), WorldModel.increments(S0, S1)
 
 
-def _critic_input(S, f, xi_n, g):
-    return torch.cat((mdp.critic_features(S, f, xi_n), g), -1)
+def _critic_input(S, f, xi_n, g, body_error=None):
+    return torch.cat((mdp.critic_features(S, f, xi_n, body_error), g), -1)
 
 
-wm_rollout = torch.compile(_wm_rollout)
-wm_err = torch.compile(_wm_err)
-imag_step = torch.compile(_imag_step)
-imag_step_sensed = torch.compile(_imag_step_sensed)
-reward_term = torch.compile(_reward_term)
-critic_input_c = torch.compile(_critic_input)
-wm_norm_data_c = torch.compile(_wm_norm_data)
-gae_targets_c = torch.compile(_gae_targets)
-critic_loss_c = torch.compile(_critic_loss)
+compile_update = torch.compile if dev.startswith("cuda") else lambda fn: fn
+wm_rollout = compile_update(_wm_rollout)
+wm_err = compile_update(_wm_err)
+imag_step = compile_update(_imag_step)
+imag_step_sensed = compile_update(_imag_step_sensed)
+reward_term = compile_update(_reward_term)
+critic_input_c = compile_update(_critic_input)
+wm_norm_data_c = compile_update(_wm_norm_data)
+gae_targets_c = compile_update(_gae_targets)
+critic_loss_c = compile_update(_critic_loss)
 
 
 def lr_at(it: int) -> float:
@@ -355,6 +438,27 @@ def _mirror_windows(w: dict, n: int) -> dict:
     return out
 
 
+optimizer_ns = 0
+
+
+def step_optimizer(optimizer, **kwargs):
+    global optimizer_ns
+    if args.phase_profile:
+        start = time.perf_counter_ns()
+        optimizer.step(**kwargs)
+        optimizer_ns += time.perf_counter_ns() - start
+    else:
+        optimizer.step(**kwargs)
+
+
+def training_backward(loss):
+    if args.device_grad_accum:
+        with backend.gradient_batch():
+            loss.backward()
+    else:
+        loss.backward()
+
+
 def wm_update():
     w = buffer.sample_windows(args.wm_batch, args.wm_window)
     if mirror is not None:
@@ -362,9 +466,9 @@ def wm_update():
     S_hat = wm_rollout(w["s"], w["a"], w["a_prev"], w["xi"])
     loss, e_last = wm_err(S_hat, w["s1"], w["mask"])
     opt_wm.zero_grad(set_to_none=True)
-    loss.backward()
+    training_backward(loss)
     nn.utils.clip_grad_norm_(wm.parameters(), 1.0)
-    opt_wm.step()
+    step_optimizer(opt_wm)
     m = w["mask"][:, -1]
     return loss.detach() / args.wm_window, (e_last.detach() * m).sum() / m.sum().clamp(min=1)
 
@@ -432,7 +536,11 @@ class Graphed:
         return tuple(x.clone() for x in self.out)
 
 
+critic_ns = 0
+
+
 def policy_update():
+    global critic_ns
     s, h = sample_valid_starts(args.pi_batch)
     S = unflatten_state(s["s"])
     xi, f, a_prev = s["xi"], s["f"], s["a_prev"]
@@ -446,7 +554,14 @@ def policy_update():
     set_requires_grad(wm, False)
     set_requires_grad(critic, False)
     B = args.pi_batch
-    g0 = motion.goal(f, K)
+    if args.batch_goal_encoding and not pipe.stateful:
+        frames = f.unsqueeze(0) + torch.arange(HZ + 1, device=f.device).unsqueeze(1)
+        goals = motion.goal(frames.flatten(), K).reshape(HZ + 1, B, -1)
+        latents = pi.encode(goals[:-1])
+        g0 = goals[0]
+    else:
+        goals, latents = None, None
+        g0 = motion.goal(f, K)
     g = g0
     S0 = S
     Ss, As, Aps, Fs, Gs = [], [], [], [], []
@@ -455,21 +570,29 @@ def policy_update():
         if pipe.stateful:
             S, a_prev, o_hist, f, g, st = imag_step_sensed(S, o_hist, a_prev, f, xi, xi_n, g, st)
         else:
-            S, a_prev, o_hist, f, g = imag_step(S, o_hist, a_prev, f, xi, xi_n, g)
+            z = None if latents is None else latents[t]
+            g_next = None if goals is None else goals[t + 1]
+            S, a_prev, o_hist, f, g = imag_step(S, o_hist, a_prev, f, xi, xi_n, g, z, g_next)
         Ss.append(S), As.append(a_prev), Fs.append(f), Gs.append(g)
     flat = lambda xs: torch.stack(xs).flatten(0, 1)  # noqa: E731  (H*B, ...)
     S_all = tuple(flat([St[i] for St in Ss]) for i in range(6))
     f_all = flat(Fs)
-    r, d = reward_term(S_all, f_all, flat(As), flat(Aps))
+    if args.reuse_actor_fk:
+        r, body_error = mdp.reward(S_all, f_all, flat(As), flat(Aps),
+                                   w_contact=args.contact_reward, return_body_error=True)
+        d = mdp.soft_termination(S_all, f_all)
+        v_boot = critic(critic_input_c(S, f, xi_n, g, body_error[-B:]))
+    else:
+        r, d = reward_term(S_all, f_all, flat(As), flat(Aps))
+        v_boot = critic((critic_input_c if args.compile_more else _critic_input)(S, f, xi_n, g))
     r, d = r.view(HZ, B), d.view(HZ, B)
-    v_boot = critic((critic_input_c if args.compile_more else _critic_input)(S, f, xi_n, g))
     # --cuda_graph: survival products as a loop (cumprod's backward reads the host)
     J, c_t, c = actor_objective(r, d, v_boot, args.gamma, loop_cumprod=GRAPH)
     r_sum = (c_t * r).detach().sum(0)
     rews, dones = r.detach(), d.detach()
     loss = -J.mean()
     opt_pi.zero_grad(set_to_none=True)
-    loss.backward()
+    training_backward(loss)
     gn = nn.utils.clip_grad_norm_(pi.parameters(), 1.0)
     if args.pi_clip_value > 0:
         nn.utils.clip_grad_value_(pi.parameters(), args.pi_clip_value)
@@ -483,17 +606,17 @@ def policy_update():
             if p.grad is not None:
                 p.grad.copy_(torch.where(finite, p.grad, 0.0))
         if isinstance(opt_pi, torch.optim.Optimizer) and not opt_pi.defaults.get("fused"):
-            opt_pi.step()
+            step_optimizer(opt_pi)
         elif isinstance(opt_pi, torch.optim.Optimizer):
             opt_pi.found_inf = (~finite).float()  # the fused kernel skips the step and undoes the step count
             try:
-                opt_pi.step()
+                step_optimizer(opt_pi)
             finally:
                 opt_pi.found_inf = None
         else:
-            opt_pi.step(ok=finite)
+            step_optimizer(opt_pi, ok=finite)
     elif torch.isfinite(gn):
-        opt_pi.step()
+        step_optimizer(opt_pi)
     if pi_avg is not None:
         if GRAPH and int(pi_avg.n_averaged) > 0:
             ema_update()
@@ -502,33 +625,48 @@ def policy_update():
     set_requires_grad(wm, True)
     set_requires_grad(critic, True)
     # ---------------- critic: GAE(lambda) targets over the imagined transitions ----------------
+    critic_start = time.perf_counter_ns() if args.phase_profile else 0
     v_loss = torch.zeros(())
     with torch.no_grad():
-        S_c = tuple(torch.cat((S0[i].unsqueeze(0), torch.stack([St[i].detach() for St in Ss])), 0).flatten(0, 1) for i in range(6))
-        f_c = torch.cat((s["f"].unsqueeze(0), torch.stack(Fs)), 0).flatten()
-        g_c = torch.cat((g0.unsqueeze(0), torch.stack(Gs)), 0).flatten(0, 1)
-        xi_c = xi_n.unsqueeze(0).expand(HZ + 1, -1, -1).flatten(0, 1)
-        X = critic_input_c(S_c, f_c, xi_c, g_c).view(HZ + 1, B, -1)
+        if args.reuse_actor_fk:
+            xi_after = xi_n.unsqueeze(0).expand(HZ, -1, -1).flatten(0, 1)
+            X_start = critic_input_c(S0, s["f"], xi_n, g0)
+            X_after = critic_input_c(S_all, f_all, xi_after, flat(Gs), body_error.detach())
+            X = torch.cat((X_start, X_after), dim=0).view(HZ + 1, B, -1)
+        else:
+            S_c = tuple(torch.cat((S0[i].unsqueeze(0), torch.stack([St[i].detach() for St in Ss])), 0).flatten(0, 1) for i in range(6))
+            f_c = torch.cat((s["f"].unsqueeze(0), torch.stack(Fs)), 0).flatten()
+            g_c = torch.cat((g0.unsqueeze(0), torch.stack(Gs)), 0).flatten(0, 1)
+            xi_c = xi_n.unsqueeze(0).expand(HZ + 1, -1, -1).flatten(0, 1)
+            X = critic_input_c(S_c, f_c, xi_c, g_c).view(HZ + 1, B, -1)
     critic.norm.update(X)
     with torch.no_grad():
         targets = (gae_targets_c if args.fused_adam else _gae_targets)(critic(X), rews, dones)  # (H, B)
     Xf, Yf = X[:-1].reshape(-1, X.shape[-1]), targets.reshape(-1)
+    critic_cache = device_critic_mse.prepare(critic, Xf) if args.device_critic_cache else None
     n = Xf.shape[0]
     mb = n // args.critic_minibatches
     for _ in range(args.critic_epochs):
         perm = torch.randperm(n, device=dev)
         for i in range(args.critic_minibatches):
             idx = perm[i * mb : (i + 1) * mb]
-            v_loss = (critic_loss_c if args.fused_adam else _critic_loss)(Xf[idx], Yf[idx])
             opt_v.zero_grad(set_to_none=True)
-            v_loss.backward()
-            nn.utils.clip_grad_norm_(critic.parameters(), 1.0)
-            opt_v.step()
+            if device_critic_mse is not None:
+                critic_input = Xf[idx] if critic_cache is None else idx
+                v_loss = device_critic_mse(critic, critic_input, Yf[idx], critic_cache)
+            else:
+                v_loss = (critic_loss_c if args.fused_adam else _critic_loss)(Xf[idx], Yf[idx])
+                v_loss.backward()
+            if not args.device_critic_adam:
+                nn.utils.clip_grad_norm_(critic.parameters(), 1.0)
+                step_optimizer(opt_v)
+    if args.phase_profile:
+        critic_ns += time.perf_counter_ns() - critic_start
     return loss.detach(), v_loss.detach(), (r_sum / HZ / 0.1).mean(), gn.detach(), c.mean().detach()
 
 
 # ------------------------------------------------------------------------------------------------
-sim_cfg = make_sim(robot)
+sim_cfg = make_sim(robot, dev)
 if args.compile_more:
     # the simulator wrapper calls these once per control step in eager mode otherwise (FK + rotations: thousands of kernels)
     mdp.reward, mdp.termination, mdp.obs = torch.compile(mdp.reward), torch.compile(mdp.termination), torch.compile(mdp.obs)
@@ -687,7 +825,7 @@ if EPROBE:
     assert not args.eprobe_async or args.eprobe_graph, "--eprobe_async needs --eprobe_graph"
     EP_PI = copy.deepcopy(pi_avg.module) if args.eprobe_async else pi_avg.module  # sweep policy (async: a snapshot)
     EP_SIDE, EP_ASYNC, ITER_NOW = (torch.cuda.Stream() if args.eprobe_async else None), {}, [0]
-    penv = TrackingSim(make_sim(robot), P_EP, robot, motion, mdp, dev, eval_mode=True, randomize=False, reset_noise=False)
+    penv = TrackingSim(make_sim(robot, dev), P_EP, robot, motion, mdp, dev, eval_mode=True, randomize=False, reset_noise=False)
     EP_FAIL = torch.zeros(motion.num_bins, device=dev)  # decayed counts of first failures per bin
     # bin b -> the next bin of the same clip (or itself at the clip end): walking it --eprobe_win times spreads a failure
     # weight back over the window before it
@@ -901,7 +1039,28 @@ if RESUME_CTRL is not None:
     print(f"--resume: LR trigger at {DECAY_AT[0]}, focus {'set' if RESUME_CTRL.get('focus_q') is not None else 'none'}", flush=True)
 
 
+if args.phase_profile:
+    import csv
+
+    profile_path = os.path.join(args.log_dir, "phase_profile.csv")
+    profile_file = open(profile_path, "a", newline="", buffering=1)
+    profile = csv.writer(profile_file)
+    if profile_file.tell() == 0:
+        profile.writerow(("iteration", "collect_ms", "physics_ms", "wm_ms", "actor_ms", "critic_ms",
+                          "mlp_forward_ms", "mlp_backward_ms", "mlp_forward_calls", "mlp_backward_calls",
+                          "iteration_ms", "sim_transitions", "optimizer_ms"))
+
 for it in range(start_it, args.iterations):
+    if args.phase_profile:
+        it_start = time.perf_counter_ns()
+        sim_before = sim_steps
+        physics_before = env.native.step_ns
+        critic_before = critic_ns
+        opt_before = optimizer_ns
+        forward_ns, backward_ns, forward_calls, backward_calls = (
+            (backend.forward_ns, backend.backward_ns, backend.forward_calls, backend.backward_calls)
+            if backend is not None else (0, 0, 0, 0)
+        )
     lr = lr_at(it)
     pi_mult = args.pi_lr_mult  # --lr_decay_ret: ramps to 1 after the trigger
     if DECAY_AT[0] is not None:
@@ -923,9 +1082,15 @@ for it in range(start_it, args.iterations):
         eprobe_burst(it)
     if args.eprobe_async:
         eprobe_async_tick(launch=True)
+    if args.phase_profile:
+        collect_start = time.perf_counter_ns()
     collect(n, stats)
+    if args.phase_profile:
+        collect_end = time.perf_counter_ns()
     for _ in range(args.wm_batches):
         l, e8 = wm_update_g()
+    if args.phase_profile:
+        wm_end = time.perf_counter_ns()
     agg["wm"].append(l), agg["wm8"].append(e8)
     if POLICY_START is None and it + 1 >= args.wm_only_iters:
         POLICY_START = args.wm_only_iters
@@ -937,6 +1102,8 @@ for it in range(start_it, args.iterations):
         if GRAPH and pi_avg is not None and int(pi_avg.n_averaged) == n_avg0:
             pi_avg.n_averaged += 1  # ema_update (and a graph replay) does not advance the host-side counter
         agg["pi"].append(pl), agg["v"].append(vl), agg["ir"].append(ir), agg["gn"].append(gn), agg["surv"].append(surv)
+    if args.phase_profile:
+        end_updates = time.perf_counter_ns()
     if (it + 1) % args.log_every == 0:
         mean = lambda x: float(sum(float(v) for v in x) / max(len(x), 1))  # noqa: E731
         mean_nn = lambda x: mean([v for v in (float(v) for v in x) if v == v])  # noqa: E731  (--reset_masked: NaN = no end)
@@ -973,6 +1140,8 @@ for it in range(start_it, args.iterations):
         ckpt_wait()
         CKPT_PENDING.append(CKPT_POOL.submit(_save_atomic, small, path))
     elif (it + 1) % args.ckpt_every == 0 or it + 1 == args.iterations or timed or out_of_time:
+        if args.device_critic_adam:
+            device_critic_mse.adam.export()
         ck = {"wm": wm.state_dict(), "pi": pi_avg.module.state_dict() if pi_avg is not None else pi.state_dict(), "pi_live": pi.state_dict(), "critic": critic.state_dict(), "opt_wm": opt_wm.state_dict(),
               "opt_pi": opt_pi.state_dict(), "opt_v": opt_v.state_dict(), "iteration": it + 1,
               "wall_time": time.time() - t_start, "sim_steps": sim_steps, "args": vars(args),
@@ -989,6 +1158,18 @@ for it in range(start_it, args.iterations):
         path = os.path.join(args.log_dir, f"ckpt_{it + 1:06d}.pt")
         torch.save(small, path + ".tmp")
         os.replace(path + ".tmp", path)
+    if args.phase_profile:
+        actor_critic_ns = end_updates - wm_end
+        critic_elapsed = critic_ns - critic_before
+        profile.writerow((
+            it + 1, (collect_end - collect_start) / 1e6, (env.native.step_ns - physics_before) / 1e6,
+            (wm_end - collect_end) / 1e6, (actor_critic_ns - critic_elapsed) / 1e6, critic_elapsed / 1e6,
+            (backend.forward_ns - forward_ns) / 1e6 if backend is not None else 0,
+            (backend.backward_ns - backward_ns) / 1e6 if backend is not None else 0,
+            backend.forward_calls - forward_calls if backend is not None else 0,
+            backend.backward_calls - backward_calls if backend is not None else 0,
+            (time.perf_counter_ns() - it_start) / 1e6, sim_steps - sim_before, (optimizer_ns - opt_before) / 1e6,
+        ))
     if out_of_time:
         print(f"time budget of {args.max_hours} h reached at it {it + 1}", flush=True)
         break

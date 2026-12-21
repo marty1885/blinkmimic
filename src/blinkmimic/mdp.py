@@ -114,7 +114,7 @@ class MDP:
         return o + (2 * torch.rand_like(o) - 1) * self.obs_noise
 
     # ---------------- reward / termination ----------------
-    def reward(self, S, f, a, a_prev, terms: bool = False, w_contact: float = 0.0):
+    def reward(self, S, f, a, a_prev, terms: bool = False, w_contact: float = 0.0, return_body_error: bool = False):
         """Per-step reward (already multiplied by dt) comparing S with reference frame f.
 
         ``w_contact`` > 0 adds the InstantTrack contact term: a smooth foot-contact indicator (ankle-roll
@@ -129,7 +129,8 @@ class MDP:
         anchor = torch.cat((p[..., :2], rp[..., 2:3]), -1)
         ref_bp = anchor.unsqueeze(-2) + mv3(dR.unsqueeze(-3), m.body_p[f] - rp.unsqueeze(-2))
         ref_bR = mm3(dR.unsqueeze(-3), m.body_R[f])
-        e_pos = ((ref_bp - bp) ** 2).sum(-1).mean(-1)
+        body_error = ref_bp - bp
+        e_pos = body_error.square().sum(-1).mean(-1)
         e_ori = rot_angle_sq(ref_bR, bR).mean(-1)
         e_lv = ((m.body_v[f] - bv) ** 2).sum(-1).mean(-1)
         e_av = ((m.body_w[f] - bw) ** 2).sum(-1).mean(-1)
@@ -163,7 +164,7 @@ class MDP:
                 "action_rate": r_rate,
                 "joint_limit": r_lim,
             }
-        return r
+        return (r, body_error) if return_body_error else r
 
     def termination(self, S, f) -> torch.Tensor:
         p, R = S[0], S[1]
@@ -181,18 +182,20 @@ class MDP:
         alive = (1 - torch.sigmoid((e_z - self.cfg.term_height) / tz)) * (1 - torch.sigmoid((e_tilt - self.cfg.term_tilt) / tt))
         return 1 - alive
 
-    def critic_features(self, S, f, xi) -> torch.Tensor:
+    def critic_features(self, S, f, xi, body_error=None) -> torch.Tensor:
         """Critic input: invariant state, goal, sim context, and robot-vs-reference errors."""
         m = self.motion
         p, R, v, w, q, qd = S
         H = yaw_mat(R)
         Ht = H.transpose(-1, -2)
         rp, rR = m.root_p[f], m.root_R[f]
-        bp = self.kin.forward(p, R, v, w, q, qd)[0]
-        dR = yaw_mat(mm3(R, rR.transpose(-1, -2)))
-        anchor = torch.cat((p[..., :2], rp[..., 2:3]), -1)
-        ref_bp = anchor.unsqueeze(-2) + mv3(dR.unsqueeze(-3), m.body_p[f] - rp.unsqueeze(-2))
-        e_body = mv3(Ht.unsqueeze(-3), ref_bp - bp).flatten(-2)
+        if body_error is None:
+            bp = self.kin.positions(p, R, v, w, q, qd)
+            dR = yaw_mat(mm3(R, rR.transpose(-1, -2)))
+            anchor = torch.cat((p[..., :2], rp[..., 2:3]), -1)
+            ref_bp = anchor.unsqueeze(-2) + mv3(dR.unsqueeze(-3), m.body_p[f] - rp.unsqueeze(-2))
+            body_error = ref_bp - bp
+        e_body = mv3(Ht.unsqueeze(-3), body_error).flatten(-2)
         e_root = mv3(Ht, rp - p)
         rel = mat_to_6d(mm3(R.transpose(-1, -2), rR))
         return torch.cat((invariant_features(S), m.q[f] - q, e_body, e_root, rel, xi), -1)

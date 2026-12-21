@@ -9,13 +9,6 @@ reference-motion states drawn by return-based bin sampling (SuperMimic paper App
 from __future__ import annotations
 
 import torch
-import mujoco_warp as mjwarp
-import warp as wp
-from mjlab.entity.data import EntityData
-from mjlab.utils.lab_api.math import quat_apply_inverse
-from mjlab.scene import Scene, SceneCfg
-from mjlab.sim import MujocoCfg, Simulation, SimulationCfg
-from mjlab.terrains import TerrainEntityCfg
 
 from .dr import DomainRandomizer, XiLayout
 from .mdp import MAX_STEP_REWARD, MDP, flatten_state
@@ -53,7 +46,17 @@ def _sim_reset(self, env_ids=None) -> None:  # mjlab Simulation.reset without ho
             mjwarp.reset_data(self.wp_model, self.wp_data, reset=self._reset_mask_wp)
 
 
-EntityData.clear_state, Simulation.reset = _clear_state, _sim_reset
+def _warp_runtime():
+    global mjwarp, wp, quat_apply_inverse, Scene, SceneCfg, MujocoCfg, Simulation, SimulationCfg, TerrainEntityCfg
+    import mujoco_warp as mjwarp
+    import warp as wp
+    from mjlab.entity.data import EntityData
+    from mjlab.utils.lab_api.math import quat_apply_inverse
+    from mjlab.scene import Scene, SceneCfg
+    from mjlab.sim import MujocoCfg, Simulation, SimulationCfg
+    from mjlab.terrains import TerrainEntityCfg
+
+    EntityData.clear_state, Simulation.reset = _clear_state, _sim_reset
 
 DECIMATION = 4  # 4 physics substeps of 5 ms per 50 Hz control step
 PHYSICS_DT = CONTROL_DT / DECIMATION
@@ -68,7 +71,10 @@ def make_scene_cfg(robot: RobotSpec, num_envs: int) -> SceneCfg:
     )
 
 
-def make_sim(robot: RobotSpec) -> SimulationCfg:
+def make_sim(robot: RobotSpec, device: str = "cuda") -> SimulationCfg | None:
+    if device == "cpu":
+        return None
+    _warp_runtime()
     return SimulationCfg(
         njmax=robot.njmax,
         nconmax=robot.nconmax,
@@ -110,11 +116,14 @@ class TrackingSim:
         delay, and pushes; ``eval_mode`` switches evaluation bookkeeping (no auto-reset, episode starts
         exactly on the reference)."""
         self.device = device
-        self.scene = Scene(make_scene_cfg(robot, num_envs), device=device)
-        self.sim = Simulation(num_envs=num_envs, cfg=sim_cfg, model=self.scene.compile(), device=device)
-        self.scene.initialize(mj_model=self.sim.mj_model, model=self.sim.model, data=self.sim.data)
-        self.robot = self.scene["robot"]
-        assert list(self.robot.joint_names) == list(robot.joint_names), self.robot.joint_names
+        if device == "cpu":
+            self.scene = self.sim = self.robot = None
+        else:
+            self.scene = Scene(make_scene_cfg(robot, num_envs), device=device)
+            self.sim = Simulation(num_envs=num_envs, cfg=sim_cfg, model=self.scene.compile(), device=device)
+            self.scene.initialize(mj_model=self.sim.mj_model, model=self.sim.model, data=self.sim.data)
+            self.robot = self.scene["robot"]
+            assert list(self.robot.joint_names) == list(robot.joint_names), self.robot.joint_names
         self.N = num_envs
         self.J = robot.num_joints
         self.spec = robot
@@ -124,18 +133,26 @@ class TrackingSim:
         self.max_episode_steps = max_episode_steps if not eval_mode else 10**9
         self.reset_noise = reset_noise and not eval_mode
         dev = self.device
-        self.default_q = self.robot.data.default_joint_pos[0].clone()
+        self.default_q = (torch.tensor(robot.default_joint_pos_list(), device=device) if device == "cpu"
+                          else self.robot.data.default_joint_pos[0].clone())
         self.alpha = torch.tensor(robot.action_scale_list(), device=dev)
 
         # ---- sim context xi (layout in blinkmimic.dr; paper setup: friction, joint offsets, com offset) ----
         self.layout = XiLayout(robot, dev)
         assert self.layout.dim == mdp.xi_dim, (self.layout.dim, mdp.xi_dim)
         self.xi = torch.zeros(self.N, self.layout.dim, device=dev)
-        self.randomizer = DomainRandomizer(robot, self.layout, self, eval_mode=not self.randomize)
-        self.randomizer.startup(self.xi)
+        if device == "cpu":
+            from .native_physics import NativePhysics
+
+            self.native = NativePhysics(robot, num_envs, self.xi, self.randomize, PHYSICS_DT)
+        else:
+            self.randomizer = DomainRandomizer(robot, self.layout, self, eval_mode=not self.randomize)
+            self.randomizer.startup(self.xi)
 
         # ---- sensing (stateful signal chain only if the robot defines one) ----
         self.pipe = ObsPipeline(robot, mdp, self.layout, dev, PHYSICS_DT)
+        if device == "cpu" and self.pipe.stateful:
+            raise ValueError("Native CPU simulation supports the stock stateless G1 sensing")
         self.obs_fresh = torch.ones(self.N, dtype=torch.bool, device=dev)
         self._obs = self._obs_state = None
         if robot.sensing.imu is not None:
@@ -179,6 +196,8 @@ class TrackingSim:
 
     # ------------------------------------------------------------------ state
     def state(self):
+        if self.device == "cpu":
+            return self.native.state()
         # root state from the free joint (qpos/qvel are current after a step; derived xpos lag a substep)
         idx = self.robot.indexing
         root_q = self.sim.data.qpos[:, idx.free_joint_q_adr]
@@ -236,22 +255,26 @@ class TrackingSim:
             if c.reset_joint_vel > 0:
                 qd = qd + torch.empty_like(qd).uniform_(-c.reset_joint_vel, c.reset_joint_vel)
         q = torch.clamp(q, self.mdp.kin.q_lo, self.mdp.kin.q_hi)
-        # mjlab's reset clears solver warm-start data and actuator targets, so it runs before the writes
-        self.sim.reset(env_ids)
-        self.scene.reset(env_ids)
-        pose = torch.cat((p + self.scene.env_origins[env_ids], mat_to_quat(R)), -1)
-        self.robot.write_root_link_pose_to_sim(pose, env_ids=env_ids)
-        self.robot.write_root_link_velocity_to_sim(torch.cat((v, w), -1), env_ids=env_ids)
-        self.robot.write_joint_position_to_sim(q, env_ids=env_ids)
-        self.robot.write_joint_velocity_to_sim(qd, env_ids=env_ids)
-        self.robot.set_joint_position_target(q, env_ids=env_ids)
+        if self.device == "cpu":
+            self.native.reset(env_ids, p, R, v, w, q, qd, self.xi)
+        else:
+            # mjlab's reset clears solver warm-start data and actuator targets, so it runs before the writes
+            self.sim.reset(env_ids)
+            self.scene.reset(env_ids)
+            pose = torch.cat((p + self.scene.env_origins[env_ids], mat_to_quat(R)), -1)
+            self.robot.write_root_link_pose_to_sim(pose, env_ids=env_ids)
+            self.robot.write_root_link_velocity_to_sim(torch.cat((v, w), -1), env_ids=env_ids)
+            self.robot.write_joint_position_to_sim(q, env_ids=env_ids)
+            self.robot.write_joint_velocity_to_sim(qd, env_ids=env_ids)
+            self.robot.set_joint_position_target(q, env_ids=env_ids)
         self.f[env_ids] = frames
         self.ep_step.index_fill_(0, env_ids, 0)  # index_fill_: no host sync (see _dev_scalar)
         self.a_prev.index_fill_(0, env_ids, 0.0)
         self.start_bin[env_ids] = bins
         self.ep_disc_ret.index_fill_(0, env_ids, 0.0)
         self.ep_ret.index_fill_(0, env_ids, 0.0)
-        self.randomizer.reset(self.xi, env_ids)  # after scene.reset, which would restore actuator defaults
+        if self.device != "cpu":
+            self.randomizer.reset(self.xi, env_ids)  # after scene.reset, which would restore actuator defaults
         self.obs_fresh.index_fill_(0, env_ids, True)
 
     def use_static_focus(self):
@@ -347,7 +370,10 @@ class TrackingSim:
 
     def refresh(self):
         """Recompute derived quantities (body poses) so the robot's mjlab data match ``state()`` after a reset."""
-        self.sim.forward()
+        if self.device == "cpu":
+            self.native.forward()
+        else:
+            self.sim.forward()
 
     # ------------------------------------------------------------------ observation
     def _imu_site(self) -> tuple[torch.Tensor, torch.Tensor]:
@@ -413,15 +439,18 @@ class TrackingSim:
         a_prev = self.a_prev.clone()
         ep_step = self.ep_step.clone()
         target = self.default_q + xi[:, 1 : 1 + self.J] + self.alpha * a
-        self.robot.set_joint_position_target(target)
-        for _ in range(DECIMATION):
-            self.scene.write_data_to_sim()
-            self.sim.step()
-            self.scene.update(PHYSICS_DT)
-            if self.pipe.stateful:
-                gyro, accel = self._imu_site() if self.spec.sensing.imu is not None else (None, None)
-                self._obs_state = self.pipe.filter_update(self._obs_state, self.robot.data.joint_vel, gyro, accel, self.xi,
-                                                          PHYSICS_DT, noise=self.randomize)  # fmt: skip
+        if self.device == "cpu":
+            self.native.step(target, DECIMATION, ~self.done_eval if self.eval_mode else None)
+        else:
+            self.robot.set_joint_position_target(target)
+            for _ in range(DECIMATION):
+                self.scene.write_data_to_sim()
+                self.sim.step()
+                self.scene.update(PHYSICS_DT)
+                if self.pipe.stateful:
+                    gyro, accel = self._imu_site() if self.spec.sensing.imu is not None else (None, None)
+                    self._obs_state = self.pipe.filter_update(self._obs_state, self.robot.data.joint_vel, gyro, accel, self.xi,
+                                                              PHYSICS_DT, noise=self.randomize)  # fmt: skip
         S1 = self.state()
         f1 = f + 1
         r, terms = self.mdp.reward(S1, f1, a, a_prev, terms=True)

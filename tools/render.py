@@ -64,6 +64,7 @@ def main():
     ap.add_argument("--fps", type=int, default=25)
     ap.add_argument("--width", type=int, default=960)
     ap.add_argument("--height", type=int, default=540)
+    ap.add_argument("--simulator-label", default="mjlab + MuJoCo-Warp")
     ap.add_argument("--title", type=str, default="")
     ap.add_argument("--clean", action="store_true", help="page style: light background, no text overlay")
     ap.add_argument("--white", action="store_true", help="paper style: white background, floor not visible, saturated blue "
@@ -101,6 +102,7 @@ def main():
         c = names.index(clip)
         T = d["root_p"].shape[0]
         alive = d["alive"][:, c]
+        end_label = "fell" if d.get("failed", np.ones(len(names), dtype=bool))[c] else "completed"
         t0 = int(a.start * 50)
         t1 = t0 + int(a.seconds * 50)
         # the recording ends once every clip has ended: after its end a clip shows its last state, the clock runs on
@@ -127,9 +129,9 @@ def main():
                     draw = ImageDraw.Draw(img)
                     s = max(1, a.height // 540)
                     bf = ImageFont.load_default(size=20 * s) if hasattr(ImageFont, "load_default") else None
-                    bb = draw.textbbox((24 * s, 20 * s), "terminated", font=bf)
+                    bb = draw.textbbox((24 * s, 20 * s), end_label, font=bf)
                     draw.rounded_rectangle((bb[0] - 12 * s, bb[1] - 7 * s, bb[2] + 12 * s, bb[3] + 7 * s), radius=14 * s, fill=(235, 104, 52))
-                    draw.text((24 * s, 20 * s), "terminated", fill=(255, 255, 255), font=bf)
+                    draw.text((24 * s, 20 * s), end_label, fill=(255, 255, 255), font=bf)
                 ff.stdin.write(np.asarray(img).tobytes())
                 continue
             draw = ImageDraw.Draw(img)
@@ -137,8 +139,8 @@ def main():
             # several policies stay in sync
             label = f"{a.title}  {clip}  t={t * 0.02:5.1f}s"
             if fell_at is not None:
-                label += f"  [terminated at {fell_at * 0.02:.1f}s]"
-            for xy, txt in (((16, 12), label), ((16, a.height - 38), f"solid: simulated {robot.name} policy (mjlab + MuJoCo-Warp)   blue ghost: reference")):
+                label += f"  [{end_label} at {fell_at * 0.02:.1f}s]"
+            for xy, txt in (((16, 12), label), ((16, a.height - 38), f"Solid: {robot.name} policy ({a.simulator_label})   Blue: reference")):
                 bb = draw.textbbox(xy, txt, font=font)
                 draw.rectangle((bb[0] - 6, bb[1] - 4, bb[2] + 6, bb[3] + 4), fill=(255, 255, 255))
                 draw.text(xy, txt, fill=(20, 20, 20), font=font)
